@@ -726,7 +726,7 @@
                     <div class="relative"
                         x-data="{ custQuery: '', custOpen: false, custResults: [], custNav: [], custHighlight: -1 }"
                         x-init="$watch('selectedCustomer', v => { const c = customers.find(x => x.id === v); custQuery = c ? c.full_name : ''; }); custQuery = (customers.find(c => c.id === selectedCustomer) || {}).full_name || ''"
-                        x-effect="custResults = customers.filter(c => { const q = custQuery.trim().toLowerCase(); if (!q) return true; return (c.full_name||'').toLowerCase().includes(q) || (c.cedula||'').toLowerCase().includes(q) || (c.phone||'').includes(q); }).slice(0, 30); custNav = [{ id: '', full_name: 'Cliente no registrado' }, ...custResults]; custHighlight = -1"
+                        x-effect="custResults = customers.filter(c => { const q = custQuery.trim().toLowerCase(); if (!q) return true; return (c.full_name||'').toLowerCase().includes(q) || String(c.cedula || '').toLowerCase().includes(q) || String(c.phone || '').toLowerCase().includes(q); }).slice(0, 30); custNav = [{ id: '', full_name: 'Cliente no registrado' }, ...custResults]; custHighlight = -1"
                         @click.outside="custOpen = false; custHighlight = -1">
                         <div class="relative">
                             <input type="text" x-model="custQuery" @focus="custOpen = true"
@@ -1156,7 +1156,7 @@
                 <div class="relative"
                     x-data="{ custQuery: '', custOpen: false, custResults: [], custNav: [], custHighlight: -1 }"
                     x-init="$watch('selectedCustomer', v => { const c = customers.find(x => x.id === v); custQuery = c ? c.full_name : ''; }); custQuery = (customers.find(c => c.id === selectedCustomer) || {}).full_name || ''"
-                    x-effect="custResults = customers.filter(c => { const q = custQuery.trim().toLowerCase(); if (!q) return true; return (c.full_name||'').toLowerCase().includes(q) || (c.cedula||'').toLowerCase().includes(q) || (c.phone||'').includes(q); }).slice(0, 30); custNav = [{ id: '', full_name: 'Cliente no registrado' }, ...custResults]; custHighlight = -1"
+                    x-effect="custResults = customers.filter(c => { const q = custQuery.trim().toLowerCase(); if (!q) return true; return (c.full_name||'').toLowerCase().includes(q) || String(c.cedula || '').toLowerCase().includes(q) || String(c.phone || '').toLowerCase().includes(q); }).slice(0, 30); custNav = [{ id: '', full_name: 'Cliente no registrado' }, ...custResults]; custHighlight = -1"
                     @click.outside="custOpen = false; custHighlight = -1">
                     <div class="relative">
                         <input type="text" x-model="custQuery" @focus="custOpen = true"
@@ -1500,7 +1500,7 @@
                                 <div class="relative flex-1"
                                     x-data="{ custQuery: '', custOpen: false, custResults: [], custHighlight: -1 }"
                                     x-init="$watch('creditForm.customer_id', v => { const c = customers.find(x => x.id === v); custQuery = c ? c.full_name : ''; }); custQuery = (customers.find(c => c.id === creditForm.customer_id) || {}).full_name || ''"
-                                    x-effect="custResults = customers.filter(c => { const q = custQuery.trim().toLowerCase(); if (!q) return true; return (c.full_name||'').toLowerCase().includes(q) || (c.cedula||'').toLowerCase().includes(q) || (c.phone||'').includes(q); }).slice(0, 30); custHighlight = -1"
+                                    x-effect="custResults = customers.filter(c => { const q = custQuery.trim().toLowerCase(); if (!q) return true; return (c.full_name||'').toLowerCase().includes(q) || String(c.cedula || '').toLowerCase().includes(q) || String(c.phone || '').toLowerCase().includes(q); }).slice(0, 30); custHighlight = -1"
                                     @click.outside="custOpen = false; custHighlight = -1">
                                     <div class="relative">
                                         <input type="text" x-model="custQuery" @focus="custOpen = true"
@@ -1931,6 +1931,9 @@
                 cart: [],
                 products: [],
                 customers: [],
+                customersLoading: false,
+                customerLoadError: '',
+                customerLoadCompleted: false,
                 customerPrices: {}, // ✅ NUEVO: Precios personalizados del cliente seleccionado
                 deliveryType: 'pickup',
                 deliveryAddress: '',
@@ -2379,28 +2382,100 @@
                     // Si llegamos aquí, todos los intentos fallaron
                     this.loading = false;
                 },
-                // ✅ OPTIMIZADO: select con columnas explícitas en vez de '*'.
-                // Solo se piden las columnas que realmente usa el frontend
-                // (buildFullAddress, loadCustomerData, el <select> de cliente, etc.)
+                // Carga TODOS los clientes activos de la sucursal en páginas.
+                // Evita el límite máximo de filas que puede aplicar Supabase/PostgREST.
+                // No cambia la separación por sucursal ni el filtro de clientes activos.
                 async loadCustomers() {
+                    if (this.customersLoading) return;
+
+                    this.customersLoading = true;
+                    this.customerLoadError = '';
+                    this.customerLoadCompleted = false;
+
+                    const pageSize = 500;
+                    const allCustomers = [];
+                    let from = 0;
+                    let expectedCount = null;
+
                     try {
-                        const { data, error } = await supabase
-                            .from('customers')
-                            .select('id, full_name, phone, email, cedula, municipio, sector, direccion_especifica, address')
-                            .eq('branch', this.userBranch)
-                            .eq('is_active', true)
-                            .order('full_name');
-                        if (error) throw error;
-                        this.customers = data || [];
-                        // ✅ Cliente por defecto de la sucursal activa (PÚBLICO GENERAL)
-                        const defaultCustomer = this.customers.find(c => c.full_name === 'PÚBLICO GENERAL');
+                        // Nunca ejecutar una consulta sin sucursal: podría devolver
+                        // resultados inesperados o hacer que parezca que faltan clientes.
+                        if (!this.userBranch) {
+                            throw new Error('No se pudo determinar la sucursal del usuario. Cierra sesión e ingresa nuevamente.');
+                        }
+
+                        while (true) {
+                            const { data, error, count } = await supabase
+                                .from('customers')
+                                .select(
+                                    'id, full_name, phone, email, cedula, municipio, sector, direccion_especifica, address',
+                                    { count: 'exact' }
+                                )
+                                .eq('branch', this.userBranch)
+                                .eq('is_active', true)
+                                .order('full_name', { ascending: true })
+                                .order('id', { ascending: true })
+                                .range(from, from + pageSize - 1);
+
+                            if (error) throw error;
+
+                            const page = Array.isArray(data) ? data : [];
+                            if (expectedCount === null && Number.isFinite(count)) {
+                                expectedCount = count;
+                            }
+
+                            if (page.length === 0) {
+                                // Si Supabase informa que aún faltan registros, no dar
+                                // una carga parcial como si hubiera terminado correctamente.
+                                if (expectedCount !== null && allCustomers.length < expectedCount) {
+                                    throw new Error(
+                                        `La consulta se interrumpió: se recibieron ${allCustomers.length} de ${expectedCount} clientes. Verifica los permisos RLS y el acceso a la tabla customers.`
+                                    );
+                                }
+                                break;
+                            }
+
+                            allCustomers.push(...page);
+                            from += page.length;
+
+                            if (expectedCount !== null) {
+                                if (allCustomers.length >= expectedCount) break;
+                            } else if (page.length < pageSize) {
+                                // Respaldo si el servidor no devuelve el conteo exacto.
+                                break;
+                            }
+                        }
+
+                        // Publicar el resultado solo cuando la carga completa terminó.
+                        // Así un fallo en una página no reemplaza los datos por una lista parcial.
+                        this.customers = allCustomers;
+
+                        const defaultCustomer = this.customers.find(
+                            c => (c.full_name || '').trim().toUpperCase() === 'PÚBLICO GENERAL'
+                        );
                         this.defaultCustomerId = defaultCustomer ? defaultCustomer.id : null;
+
                         if (!this.defaultCustomerId) {
                             console.warn('⚠️ No se encontró el cliente "PÚBLICO GENERAL" para la sucursal', this.userBranch);
                         }
+
+                        this.customerLoadCompleted = true;
+                        console.info(
+                            `✅ Clientes cargados: ${this.customers.length}` +
+                            (expectedCount !== null ? ` de ${expectedCount}` : '') +
+                            ` | Sucursal: ${this.userBranch}`
+                        );
                     } catch (err) {
-                        console.error('Error cargando clientes:', err);
+                        this.customerLoadError = err?.message || 'No fue posible cargar los clientes.';
+                        console.error('❌ Error cargando clientes:', err);
+                        showToast('No se pudieron cargar los clientes. Verifica la conexión e intenta nuevamente.', 'error');
+                    } finally {
+                        this.customersLoading = false;
                     }
+                },
+                async reloadCustomers() {
+                    if (this.customersLoading) return;
+                    await this.loadCustomers();
                 },
                 // ✅ NUEVO: Cargar precios personalizados del cliente seleccionado
                 async loadCustomerPrices(customerId) {
